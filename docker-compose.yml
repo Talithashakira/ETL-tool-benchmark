@@ -1,0 +1,202 @@
+version: '3.8'
+
+# ============================================
+# Network Definition
+# ============================================
+networks:
+  etl-benchmark-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${SUBNET:-172.20.0.0/16}
+
+# ============================================
+# Volumes for Data Persistence
+# ============================================
+volumes:
+  postgres-source-data:
+    driver: local
+  postgres-target-data:
+    driver: local
+  benchbase-data:
+    driver: local
+
+services:
+  # ============================================
+  # PostgreSQL Source Database (TPC-C OLTP Data)
+  # ============================================
+  postgres-source:
+    image: postgres:15
+    container_name: postgres-source
+    hostname: postgres-source
+    networks:
+      etl-benchmark-net:
+        ipv4_address: 172.20.0.10
+    environment:
+      POSTGRES_DB: ${POSTGRES_SOURCE_DB:-tpcc_source}
+      POSTGRES_USER: ${POSTGRES_USER:-etl_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+
+      # PostgreSQL Performance Tuning for Benchmarking
+      POSTGRES_INITDB_ARGS: "-E UTF8 --locale=C"
+
+      # Shared memory settings
+      POSTGRES_SHARED_BUFFERS: "2GB"
+      POSTGRES_EFFECTIVE_CACHE_SIZE: "6GB"
+      POSTGRES_WORK_MEM: "64MB"
+      POSTGRES_MAINTENANCE_WORK_MEM: "512MB"
+
+      # WAL settings
+      POSTGRES_WAL_BUFFERS: "16MB"
+      POSTGRES_CHECKPOINT_COMPLETION_TARGET: "0.9"
+      POSTGRES_MAX_WAL_SIZE: "2GB"
+
+      # Connection settings
+      POSTGRES_MAX_CONNECTIONS: "200"
+
+    volumes:
+      - postgres-source-data:/var/lib/postgresql/data
+      - ./postgres/init-scripts:/docker-entrypoint-initdb.d:ro
+      - ./postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./data/postgres-source:/backup
+
+    ports:
+      - "5432:5432"
+
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 4G
+        reservations:
+          cpus: '1'
+          memory: 2G
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-etl_user} -d ${POSTGRES_SOURCE_DB:-tpcc_source}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+    restart: unless-stopped
+
+    command: >
+      postgres
+      -c shared_buffers=2GB
+      -c effective_cache_size=6GB
+      -c work_mem=64MB
+      -c maintenance_work_mem=512MB
+      -c max_connections=200
+      -c random_page_cost=1.1
+      -c effective_io_concurrency=200
+      -c wal_buffers=16MB
+      -c checkpoint_completion_target=0.9
+      -c max_wal_size=2GB
+
+  # ============================================
+  # PostgreSQL Target Database (Data Warehouse)
+  # ============================================
+  postgres-target:
+    image: postgres:15
+    container_name: postgres-target
+    hostname: postgres-target
+    networks:
+      etl-benchmark-net:
+        ipv4_address: 172.20.0.11
+    environment:
+      POSTGRES_DB: ${POSTGRES_TARGET_DB:-tpcc_target}
+      POSTGRES_USER: ${POSTGRES_USER:-etl_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_INITDB_ARGS: "-E UTF8 --locale=C"
+
+      # Same performance tuning as source
+      POSTGRES_SHARED_BUFFERS: "2GB"
+      POSTGRES_EFFECTIVE_CACHE_SIZE: "6GB"
+      POSTGRES_WORK_MEM: "64MB"
+      POSTGRES_MAINTENANCE_WORK_MEM: "512MB"
+      POSTGRES_MAX_CONNECTIONS: "200"
+
+    volumes:
+      - postgres-target-data:/var/lib/postgresql/data
+      - ./postgres/init-scripts:/docker-entrypoint-initdb.d:ro
+      - ./postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./data/postgres-target:/backup
+
+    ports:
+      - "5433:5432"
+
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 4G
+        reservations:
+          cpus: '1'
+          memory: 2G
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-etl_user} -d ${POSTGRES_TARGET_DB:-tpcc_target}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+    restart: unless-stopped
+
+    command: >
+      postgres
+      -c shared_buffers=2GB
+      -c effective_cache_size=6GB
+      -c work_mem=64MB
+      -c maintenance_work_mem=512MB
+      -c max_connections=200
+      -c random_page_cost=1.1
+      -c effective_io_concurrency=200
+      -c wal_buffers=16MB
+      -c checkpoint_completion_target=0.9
+      -c max_wal_size=2GB
+
+  # ============================================
+  # BenchBase TPC-C Data Generator
+  # ============================================
+  benchbase:
+    image: benchbase/benchbase:latest
+    container_name: benchbase-tpcc
+    hostname: benchbase
+    networks:
+      - etl-benchmark-net
+    volumes:
+      - ./configs/benchbase:/benchbase/config:ro
+      - ./data/benchbase-output:/benchbase/results
+      - benchbase-data:/benchbase/data
+    environment:
+      BENCHBASE_PROFILE: postgres
+      # Connection string ke source database
+      DATABASE_URL: "jdbc:postgresql://postgres-source:5432/${POSTGRES_SOURCE_DB:-tpcc_source}"
+      DATABASE_USERNAME: ${POSTGRES_USER:-etl_user}
+      DATABASE_PASSWORD: ${POSTGRES_PASSWORD}
+
+      # TPC-C Configuration
+      TPCC_WAREHOUSES: ${TPCC_WAREHOUSES_SMALL:-10}
+      TPCC_TERMINALS: 10
+      TPCC_SCALE_FACTOR: 1
+
+    depends_on:
+      postgres-source:
+        condition: service_healthy
+
+    # Profile untuk selective execution
+    profiles:
+      - setup
+
+    # Command akan di-override saat generate data
+    entrypoint: /bin/bash
+    command: >
+      -c "
+        echo '⏳ Waiting for PostgreSQL to be ready...'
+        sleep 15
+        echo '✅ PostgreSQL is ready'
+        echo 'ℹ️  BenchBase container is ready. Use setup scripts to generate data.'
+        tail -f /dev/null
+      "

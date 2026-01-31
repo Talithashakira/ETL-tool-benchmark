@@ -1,0 +1,97 @@
+version: '3.8'
+
+services:
+  # ============================================
+  # Mage.ai ETL Platform
+  # ============================================
+  mage:
+    build:
+      context: ./mage
+      dockerfile: Dockerfile
+      args:
+        PYTHON_VERSION: "3.11"
+        USER_CODE_PATH: "/home/src"
+    image: etl-benchmark-mage:latest
+    container_name: mage-etl
+    hostname: mage
+
+    networks:
+      - etl-benchmark-net
+
+    environment:
+      # Mage server configuration
+      PROJECT_NAME: etl_benchmark
+      MAGE_DATA_DIR: /home/src/data
+
+      # Database connections
+      SOURCE_DB_HOST: postgres-source
+      SOURCE_DB_PORT: 5432
+      SOURCE_DB_NAME: ${POSTGRES_SOURCE_DB:-tpcc_source}
+      SOURCE_DB_USER: ${POSTGRES_USER:-etl_user}
+      SOURCE_DB_PASSWORD: ${POSTGRES_PASSWORD}
+
+      TARGET_DB_HOST: postgres-target
+      TARGET_DB_PORT: 5432
+      TARGET_DB_NAME: ${POSTGRES_TARGET_DB:-tpcc_target}
+      TARGET_DB_USER: ${POSTGRES_USER:-etl_user}
+      TARGET_DB_PASSWORD: ${POSTGRES_PASSWORD}
+
+      # Python environment
+      PYTHONUNBUFFERED: 1
+      PYTHONDONTWRITEBYTECODE: 1
+
+      # Experiment metadata
+      ETL_TOOL: mage
+      DATA_SCALE: ${DATA_SCALE:-small}
+      RUN_ID: ${RUN_ID:-1}
+
+      # Resource tracking
+      TRACK_RESOURCES: "true"
+
+      # Timezone
+      TZ: ${TZ:-Asia/Jakarta}
+
+    volumes:
+      # Mage project files (read-only untuk mencegah modifikasi)
+      - ./mage:/home/src:ro
+
+      # Results output (read-write)
+      - ./results/mage:/home/results
+
+      # Docker socket untuk monitoring (read-only)
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+    ports:
+      - "6789:6789"
+
+    deploy:
+      resources:
+        limits:
+          cpus: '${CPU_LIMIT:-4}'
+          memory: ${MEMORY_LIMIT:-8G}
+        reservations:
+          cpus: '${CPU_RESERVATION:-2}'
+          memory: ${MEMORY_RESERVATION:-4G}
+
+    depends_on:
+      postgres-source:
+        condition: service_healthy
+      postgres-target:
+        condition: service_healthy
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:6789/api/status"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+    # Profile untuk selective execution
+    profiles:
+      - mage
+
+    restart: unless-stopped
+
+networks:
+  etl-benchmark-net:
+    external: true

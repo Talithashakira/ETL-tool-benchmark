@@ -1,0 +1,267 @@
+version: '3.8'
+
+# ============================================
+# Airflow Common Configuration (DRY principle)
+# ============================================
+x-airflow-common:
+  &airflow-common
+  build:
+    context: ./airflow
+    dockerfile: Dockerfile
+    args:
+      AIRFLOW_VERSION: "2.8.1"
+      PYTHON_VERSION: "3.11"
+  image: etl-benchmark-airflow:latest
+
+  environment: &airflow-common-env
+    # ===== Core Configuration =====
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER:-airflow}:${AIRFLOW_DB_PASSWORD:-airflow_secure_pass}@postgres-airflow:5432/${AIRFLOW_DB_NAME:-airflow}
+    AIRFLOW__CORE__FERNET_KEY: ''
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'false'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__CORE__LOAD_DEFAULT_CONNECTIONS: 'false'
+
+    # ===== Database Connections (Custom) =====
+    # These will be used in DAGs
+    SOURCE_DB_HOST: postgres-source
+    SOURCE_DB_PORT: 5432
+    SOURCE_DB_NAME: ${POSTGRES_SOURCE_DB:-tpcc_source}
+    SOURCE_DB_USER: ${POSTGRES_USER:-etl_user}
+    SOURCE_DB_PASSWORD: ${POSTGRES_PASSWORD}
+
+    TARGET_DB_HOST: postgres-target
+    TARGET_DB_PORT: 5432
+    TARGET_DB_NAME: ${POSTGRES_TARGET_DB:-tpcc_target}
+    TARGET_DB_USER: ${POSTGRES_USER:-etl_user}
+    TARGET_DB_PASSWORD: ${POSTGRES_PASSWORD}
+
+    # ===== Performance Tuning =====
+    AIRFLOW__CORE__PARALLELISM: 32
+    AIRFLOW__CORE__MAX_ACTIVE_RUNS_PER_DAG: 1
+    AIRFLOW__CORE__DAG_CONCURRENCY: 16
+    AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: 16
+
+    # ===== Scheduler Configuration =====
+    AIRFLOW__SCHEDULER__MIN_FILE_PROCESS_INTERVAL: 30
+    AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: 60
+    AIRFLOW__SCHEDULER__PARSING_PROCESSES: 2
+    AIRFLOW__SCHEDULER__SCHEDULER_HEARTBEAT_SEC: 5
+
+    # ===== Logging =====
+    AIRFLOW__LOGGING__LOGGING_LEVEL: INFO
+    AIRFLOW__LOGGING__FAB_LOGGING_LEVEL: WARN
+
+    # ===== Webserver =====
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'true'
+    AIRFLOW__WEBSERVER__RBAC: 'true'
+
+    # ===== Experiment Metadata =====
+    ETL_TOOL: airflow
+    DATA_SCALE: ${DATA_SCALE:-small}
+    RUN_ID: ${RUN_ID:-1}
+
+    # ===== Python Environment =====
+    PYTHONUNBUFFERED: 1
+    PYTHONDONTWRITEBYTECODE: 1
+
+    # ===== Timezone =====
+    TZ: ${TZ:-Asia/Jakarta}
+
+  volumes:
+    # DAGs (read-only)
+    - ./airflow/dags:/opt/airflow/dags:ro
+
+    # Logs (read-write)
+    - ./airflow/logs:/opt/airflow/logs
+
+    # Plugins (read-only)
+    - ./airflow/plugins:/opt/airflow/plugins:ro
+
+    # Results output
+    - ./results/airflow:/opt/airflow/results
+
+    # Docker socket untuk monitoring
+    - /var/run/docker.sock:/var/run/docker.sock:ro
+
+  user: "${AIRFLOW_UID:-50000}:${AIRFLOW_GID:-0}"
+
+  depends_on: &airflow-common-depends-on
+    postgres-airflow:
+      condition: service_healthy
+
+services:
+  # ============================================
+  # PostgreSQL Metadata Database for Airflow
+  # ============================================
+  postgres-airflow:
+    image: postgres:15
+    container_name: postgres-airflow
+    hostname: postgres-airflow
+    networks:
+      etl-benchmark-net:
+        ipv4_address: 172.20.0.12
+
+    environment:
+      POSTGRES_USER: ${AIRFLOW_DB_USER:-airflow}
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:-airflow_secure_pass}
+      POSTGRES_DB: ${AIRFLOW_DB_NAME:-airflow}
+      POSTGRES_INITDB_ARGS: "-E UTF8 --locale=C"
+
+    volumes:
+      - postgres-airflow-data:/var/lib/postgresql/data
+
+    ports:
+      - "5434:5432"
+
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 2G
+        reservations:
+          cpus: '0.5'
+          memory: 1G
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${AIRFLOW_DB_USER:-airflow}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+    restart: unless-stopped
+
+    profiles:
+      - airflow
+
+  # ============================================
+  # Airflow Database Initialization
+  # ============================================
+  airflow-init:
+    <<: *airflow-common
+    container_name: airflow-init
+    hostname: airflow-init
+    networks:
+      - etl-benchmark-net
+
+    entrypoint: /bin/bash
+    command: >
+      -c "
+        echo '🔧 Initializing Airflow database...'
+        airflow db migrate
+
+        echo '👤 Creating admin user...'
+        airflow users create \
+          --username ${AIRFLOW_ADMIN_USERNAME:-admin} \
+          --firstname Admin \
+          --lastname User \
+          --role Admin \
+          --email ${AIRFLOW_ADMIN_EMAIL:-admin@etl-benchmark.local} \
+          --password ${AIRFLOW_ADMIN_PASSWORD:-admin}
+
+        echo '✅ Airflow initialization complete!'
+      "
+
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_MIGRATE: 'true'
+      _AIRFLOW_WWW_USER_CREATE: 'true'
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_ADMIN_USERNAME:-admin}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-admin}
+
+    user: "0:0"
+
+    profiles:
+      - airflow
+
+    restart: on-failure
+
+  # ============================================
+  # Airflow Webserver
+  # ============================================
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: airflow-webserver
+    hostname: airflow-webserver
+    networks:
+      - etl-benchmark-net
+
+    command: webserver
+
+    ports:
+      - "8080:8080"
+
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 4G
+        reservations:
+          cpus: '1'
+          memory: 2G
+
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+    restart: unless-stopped
+
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+    profiles:
+      - airflow
+
+  # ============================================
+  # Airflow Scheduler
+  # ============================================
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: airflow-scheduler
+    hostname: airflow-scheduler
+    networks:
+      - etl-benchmark-net
+
+    command: scheduler
+
+    deploy:
+      resources:
+        limits:
+          cpus: '${CPU_LIMIT:-4}'
+          memory: ${MEMORY_LIMIT:-8G}
+        reservations:
+          cpus: '${CPU_RESERVATION:-2}'
+          memory: ${MEMORY_RESERVATION:-4G}
+
+    healthcheck:
+      test: ["CMD", "airflow", "jobs", "check", "--job-type", "SchedulerJob", "--hostname", "$(hostname)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+    restart: unless-stopped
+
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+    profiles:
+      - airflow
+
+volumes:
+  postgres-airflow-data:
+    driver: local
+
+networks:
+  etl-benchmark-net:
+    external: true
+
+

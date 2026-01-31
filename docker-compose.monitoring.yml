@@ -1,0 +1,43 @@
+version: '3.8'
+
+services:
+  # ============================================
+  # cAdvisor - Container Resource Monitoring
+  # ============================================
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.47.2
+    container_name: cadvisor
+    hostname: cadvisor
+    networks:
+      - etl-benchmark-net
+
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+
+    ports:
+      - "${CADVISOR_PORT:-8081}:8080"
+
+    privileged: true
+
+    devices:
+      - /dev/kmsg
+
+    command:
+      - --housekeeping_interval=10s
+      - --docker_only=true
+      - --disable_metrics=disk,network,tcp,udp,percpu,sched,process
+
+    restart: unless-stopped
+
+    profiles:
+      - monitoring
+
+networks:
+  etl-benchmark-net:
+    external: true
+
+
